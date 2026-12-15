@@ -219,6 +219,9 @@ pub async fn start_tls(tcp: TcpStream, endpoint: &Endpoint) -> Result<Conn> {
 /// the very one presented (pinned), for servers like Proton Mail Bridge
 /// that make their own.
 pub fn tls_config(certificate: Option<&Path>) -> Result<Arc<ClientConfig>> {
+    // ring, as chosen. rustls deprecated it (0.23.48) only for having no
+    // post-quantum key exchange, which takes aws-lc-rs.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let extra = match certificate {
         Some(path) => read_certificates(path)?,
