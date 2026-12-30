@@ -6549,8 +6549,8 @@ pub mod tests {
         assert_eq!(app.accounts.len(), 2);
         let asked = |app: &mut App| {
             app.prompt = None;
-            for i in 0..2 {
-                app.accounts[i].state = State::NeedPassword {
+            for account in &mut app.accounts {
+                account.state = State::NeedPassword {
                     refused: false,
                     locked: true,
                 };
