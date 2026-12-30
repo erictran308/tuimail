@@ -93,7 +93,7 @@ async fn run() -> Result<()> {
     let settings_path = settings::path(&config.data_dir);
     let (settings, unknown_settings) = settings::Settings::load_checked(&settings_path)?;
     let (accounts, warnings) = account::load(&account::path(&config.data_dir))?;
-    let keychain = secrets::init_keychain();
+    let keychain = secrets::init_keychain().await;
     if check {
         return print_check(&config, &accounts, &warnings, keychain);
     }

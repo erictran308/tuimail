@@ -47,23 +47,28 @@ impl std::fmt::Debug for Secret {
 
 /// Picks the system's keychain as where entries go. Returns whether there
 /// is one: without (Linux with no Secret Service), passwords are asked for.
-pub fn init_keychain() -> bool {
-    #[cfg(target_os = "macos")]
-    let store = apple_native_keyring_store::keychain::Store::new()
-        .map(|s| s as Arc<keyring_core::CredentialStore>);
-    #[cfg(windows)]
-    let store =
-        windows_native_keyring_store::Store::new().map(|s| s as Arc<keyring_core::CredentialStore>);
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let store = zbus_secret_service_keyring_store::Store::new()
-        .map(|s| s as Arc<keyring_core::CredentialStore>);
-    match store {
-        Ok(store) => {
-            keyring_core::set_default_store(store);
-            true
-        }
-        Err(_) => false,
-    }
+pub async fn init_keychain() -> bool {
+    open_keychain(keyring_core::set_default_store).await.is_ok()
+}
+
+/// Opens the system's keychain and gives it to `with`, both on a blocking
+/// thread, as every use of it is: the Secret Service's store waits on a
+/// runtime of its own when it's opened, used or dropped, and tokio panics
+/// when that's done on a thread already running one.
+async fn open_keychain(
+    with: impl FnOnce(Arc<keyring_core::CredentialStore>) + Send + 'static,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        let store = apple_native_keyring_store::keychain::Store::new()?;
+        #[cfg(windows)]
+        let store = windows_native_keyring_store::Store::new()?;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let store = zbus_secret_service_keyring_store::Store::new()?;
+        with(store);
+        Ok(())
+    })
+    .await?
 }
 
 fn entry(id: &str) -> Result<keyring_core::Entry> {
@@ -430,6 +435,19 @@ mod tests {
     fn a_secret_never_shows_in_debug_output() {
         let secret = Secret::new("hunter2");
         assert!(!format!("{secret:?}").contains("hunter2"));
+    }
+
+    /// With a Secret Service or without one (as in CI), opening it from
+    /// inside the runtime must not panic (issue #4). The store isn't set as
+    /// the default, so no test can reach the real keychain.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_keychain_opens_from_inside_the_runtime() {
+        if let Err(e) = open_keychain(drop).await {
+            assert!(
+                e.downcast_ref::<tokio::task::JoinError>().is_none(),
+                "opening the keychain panicked"
+            );
+        }
     }
 
     #[cfg(unix)]
