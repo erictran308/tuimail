@@ -100,7 +100,7 @@ To look around first, `tuimail --demo` shows made-up accounts and mail, connecti
 tuimail --check
 ```
 
-It says where your data folder is, whether a keychain is there for passwords, and each account it found: its servers, security and where its password comes from. An account it can't use, or a line in `accounts.toml` it doesn't understand, shows up as a warning.
+It says where your data folder is, whether a keychain is there for passwords (and if not, why), and each account it found: its servers, security and where its password comes from. An account it can't use, or a line in `accounts.toml` it doesn't understand, shows up as a warning.
 
 ## Keys
 

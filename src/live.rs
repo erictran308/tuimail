@@ -53,7 +53,7 @@ async fn start(account: Account) -> (Worker, UnboundedReceiver<Event>) {
     let tls = net::tls_config(account.certificate.as_deref()).unwrap();
     let endpoints = Endpoints::of(&account, tls);
     let creds = Credentials::new(Arc::new(account), false);
-    creds.set(Secret::new("secret")).await;
+    creds.set(Secret::new("secret"));
     let (tx, rx) = unbounded_channel();
     let tx = Mutex::new(tx);
     let sink: worker::Sink = Arc::new(move |e| {
@@ -549,7 +549,7 @@ async fn live_pop3_downloads_new_mail_once_and_deletes_when_asked() {
 #[ignore]
 async fn live_a_wrong_password_asks_again() {
     let (bob, mut events) = start(account("bob", Protocol::Imap)).await;
-    bob.creds.set(Secret::new("wrong")).await;
+    bob.creds.set(Secret::new("wrong"));
     bob.tx.send(Request::Folders).unwrap();
     let state = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -561,7 +561,11 @@ async fn live_a_wrong_password_asks_again() {
     })
     .await
     .unwrap();
-    assert_eq!(state, worker::State::NeedPassword { refused: true });
+    let refused = worker::State::NeedPassword {
+        refused: true,
+        locked: false,
+    };
+    assert_eq!(state, refused);
 }
 
 /// A TCP proxy to GreenMail's IMAP port that can be cut (every connection

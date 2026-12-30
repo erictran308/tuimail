@@ -7,6 +7,7 @@ mod config;
 mod demo;
 mod icons;
 mod imap;
+mod keychain;
 #[cfg(test)]
 mod live;
 mod mail;
@@ -38,6 +39,11 @@ use crossterm::execute;
 
 use crate::account::{Auth, PasswordFrom};
 
+/// How long quitting waits for passwords being saved in the keychain, or
+/// taken out of it, and then for what else is still running (a lookup of a
+/// server's name, say).
+const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 fn main() -> Result<()> {
     // Before any thread exists: PATH keeps only its absolute folders.
     // tuimail names every program it starts by its full path, but code it
@@ -51,10 +57,19 @@ fn main() -> Result<()> {
         // SAFETY: as above.
         None => unsafe { std::env::remove_var("PATH") },
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run())
+        .build()?;
+    let result = runtime.block_on(run());
+    // Neither for however long it takes: the system may be asking to unlock
+    // the keychain.
+    if !keychain::finish(QUIT_WAIT) {
+        eprintln!(
+            "The keychain didn't answer in time, or refused: a password may not have been saved there, or taken out of it."
+        );
+    }
+    runtime.shutdown_timeout(QUIT_WAIT);
+    result
 }
 
 async fn run() -> Result<()> {
@@ -93,10 +108,15 @@ async fn run() -> Result<()> {
     let settings_path = settings::path(&config.data_dir);
     let (settings, unknown_settings) = settings::Settings::load_checked(&settings_path)?;
     let (accounts, warnings) = account::load(&account::path(&config.data_dir))?;
-    let keychain = secrets::init_keychain().await;
+    let keychain = keychain::open().await;
     if check {
-        return print_check(&config, &accounts, &warnings, keychain);
+        return print_check(&config, &accounts, &warnings, &keychain);
     }
+
+    let keychain = match &keychain {
+        Ok(()) => true,
+        Err(e) => e.is::<keychain::Late>(),
+    };
     let store = store::Store::open(&config.data_dir.join("tuimail.db"))?;
 
     // Password commands run now, with the terminal, so one that needs to
@@ -143,6 +163,7 @@ async fn run() -> Result<()> {
         app.error(note.clone());
     }
     let result = app.run(&mut terminal, rx).await;
+    keychain::ending();
     drop(app);
     let _ = execute!(stdout(), DisableBracketedPaste);
     ratatui::restore();
@@ -169,16 +190,21 @@ fn print_check(
     config: &config::Config,
     accounts: &[account::Account],
     warnings: &[String],
-    keychain: bool,
+    keychain: &Result<()>,
 ) -> Result<()> {
     let mut out = format!(
         "tuimail {}\ndata folder  {}\nkeychain     {}\n",
         env!("CARGO_PKG_VERSION"),
         config::shown(&config.data_dir),
-        if keychain {
-            "the system's"
-        } else {
-            "none: passwords are asked for at each start"
+        match keychain {
+            Ok(()) => "the system's".to_string(),
+            Err(e) if e.is::<keychain::Late>() =>
+                "the system's, but it isn't answering: passwords are asked for, and R tries it again"
+                    .to_string(),
+            Err(e) => format!(
+                "none: passwords are asked for at each start ({})",
+                text::one_line(&e.to_string(), 200)
+            ),
         }
     );
     if accounts.is_empty() {

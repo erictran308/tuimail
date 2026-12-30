@@ -206,6 +206,8 @@ pub struct AccountState {
     pub account: Arc<Account>,
     pub id: String,
     pub worker: Option<Worker>,
+    /// With no worker, what a new account's password is kept with.
+    creds: Option<Credentials>,
     pub state: State,
     pub folders: Vec<Folder>,
     pub expanded: bool,
@@ -222,8 +224,12 @@ pub struct AccountState {
     /// POP3: a check was asked for while one ran: another follows it.
     pop_again: bool,
     /// The password prompt was put off (`Esc`): it isn't opened on its own
-    /// again, only with P or Enter on the account's row.
+    /// again, only with P or Enter on the account's row, until the account
+    /// is online, or R tries a locked keychain again.
     password_put_off: bool,
+    /// Said that the keychain is locked: not again at every check, until
+    /// the account is online or R.
+    keychain_said: bool,
     /// Changes (moves, flags, deletes) not yet made on the server.
     waiting: std::cell::Cell<usize>,
 }
@@ -286,6 +292,10 @@ pub enum PromptKind {
 pub struct Prompt {
     pub kind: PromptKind,
     pub input: TextArea<'static>,
+    opened: Instant,
+    /// It opened by itself: keys typed in the next moment were meant for
+    /// what it covered.
+    by_itself: bool,
 }
 
 impl Prompt {
@@ -296,7 +306,23 @@ impl Prompt {
         if matches!(kind, PromptKind::Password(_)) {
             input.set_mask_char('•');
         }
-        Self { kind, input }
+        Self {
+            kind,
+            input,
+            opened: Instant::now(),
+            by_itself: false,
+        }
+    }
+
+    /// One the user didn't ask for.
+    fn on_its_own(mut self) -> Self {
+        self.by_itself = true;
+        self
+    }
+
+    /// It just opened by itself.
+    fn early(&self) -> bool {
+        self.by_itself && self.opened.elapsed() < CONFIRM_GRACE
     }
 
     pub fn text(&self) -> String {
@@ -589,6 +615,8 @@ pub struct App {
     deletes_waiting: VecDeque<Confirm>,
     pub help: Option<HelpMenu>,
     pub status: Option<Status>,
+    /// The last tick.
+    ticked: Instant,
     pending: Option<((usize, String, u32), Pending)>,
     /// Flags changed here, and when.
     local_flags: HashMap<(usize, String, u32), Instant>,
@@ -755,6 +783,7 @@ impl App {
             deletes_waiting: VecDeque::new(),
             help: None,
             status: None,
+            ticked: Instant::now(),
             pending: None,
             local_flags: HashMap::new(),
             local_removed: HashMap::new(),
@@ -804,11 +833,11 @@ impl App {
         } else {
             match net::tls_config(account.certificate.as_deref()) {
                 Ok(tls) => {
-                    let creds = Credentials::new(account.clone(), self.keychain);
+                    let creds = Credentials::new(account.clone(), self.keychain)
+                        .reporting(self.report_failures());
                     if let Some(secret) = password {
-                        let creds = creds.clone();
                         // Set before the worker can ask for it.
-                        futures::executor::block_on(creds.set(secret));
+                        creds.set(secret);
                     }
                     let endpoints = Endpoints::of(&account, tls);
                     let tx = Mutex::new(self.tx.clone());
@@ -838,6 +867,7 @@ impl App {
             account,
             id,
             worker,
+            creds: None,
             state,
             folders,
             expanded: true,
@@ -848,6 +878,7 @@ impl App {
             popped_once: false,
             pop_again: false,
             password_put_off: false,
+            keychain_said: false,
             waiting: Default::default(),
         });
         self.accounts.len() - 1
@@ -948,14 +979,29 @@ impl App {
         });
     }
 
+    /// A prompt under a confirmation is seen, and gets keys, from now on.
+    fn prompt_covered(&mut self) {
+        if let Some(prompt) = self.prompt.as_mut() {
+            prompt.opened = Instant::now();
+        }
+    }
+
     fn on_tick(&mut self) {
+        if self.confirm.is_some() {
+            self.prompt_covered();
+        }
         // Agents turned off in settings.toml (`agents_allowed`): stopped
         // here, once what was refused has been answered.
         if !self.settings.agents && self.agents.is_some() {
             self.listen_for_agents();
         }
         self.ask_agents();
-        if let Some(status) = &self.status {
+        let since = std::mem::replace(&mut self.ticked, Instant::now()).elapsed();
+        if let Some(status) = &mut self.status {
+            // An open prompt hides it: an error's time stands still.
+            if status.error && self.prompt.is_some() {
+                status.at = (status.at + since).min(Instant::now());
+            }
             let keep = if status.error { ERROR_FOR } else { STATUS_FOR };
             if status.at.elapsed() >= keep {
                 self.status = None;
@@ -1234,12 +1280,28 @@ impl App {
         match event {
             E::State(state) => {
                 let name = self.account_name(i);
-                if let State::NeedPassword { refused } = &state {
-                    let refused = *refused;
+                // A POP3 check asked for (R, a password typed) while the one
+                // that needs a password was out: made now.
+                let again = matches!(state, State::NeedPassword { .. })
+                    && std::mem::take(&mut self.accounts[i].pop_again);
+                let stale = again && matches!(state, State::NeedPassword { locked: true, .. });
+                if let State::NeedPassword { refused, locked } = &state
+                    && !stale
+                {
+                    let (refused, locked) = (*refused, *locked);
+                    let said =
+                        locked && std::mem::replace(&mut self.accounts[i].keychain_said, true);
                     let signs_in = crate::oauth::built_in(&self.accounts[i].account);
                     let from_command = self.accounts[i].account.password == PasswordFrom::Command
                         || self.accounts[i].account.auth == account::Auth::Oauth2;
-                    if signs_in {
+                    if signs_in && locked {
+                        if !said {
+                            self.error(format!(
+                                "{}: R tries it again, P on its row signs in anew",
+                                locked_text(&name)
+                            ));
+                        }
+                    } else if signs_in {
                         self.error(format!(
                             "{name} needs you to sign in: P on its row opens your browser"
                         ));
@@ -1252,16 +1314,31 @@ impl App {
                         && self.setup.is_none()
                         && !self.accounts[i].password_put_off
                     {
-                        self.prompt = Some(Prompt::new(PromptKind::Password(i), ""));
+                        self.prompt = Some(Prompt::new(PromptKind::Password(i), "").on_its_own());
                         if refused {
-                            self.error(format!("{name}: the server refused the password"));
+                            self.error(refused_text(&name));
                         }
+                    } else if locked && !said {
+                        self.error(format!(
+                            "{}: R tries it again, P on its row asks for the password",
+                            locked_text(&name)
+                        ));
                     }
                 }
                 if !matches!(state, State::Online | State::Connecting) {
                     self.accounts[i].syncing.clear();
                 }
+                if state == State::Online {
+                    // Asked for, and said, again if it's wanted later. (An
+                    // open prompt stays: closing it would send what's typed
+                    // next elsewhere.)
+                    self.accounts[i].password_put_off = false;
+                    self.accounts[i].keychain_said = false;
+                }
                 self.accounts[i].state = state;
+                if again {
+                    self.pop_check(i);
+                }
             }
             E::Folders(folders) => {
                 let id = self.accounts[i].id.clone();
@@ -2912,6 +2989,7 @@ impl App {
                 let _ = ask.reply.send(Err("The user didn't answer in time".into()));
                 if self.confirm == Some(Confirm::Agent { id: ask.id }) {
                     self.confirm = None;
+                    self.prompt_covered();
                 }
             } else {
                 i += 1;
@@ -4176,7 +4254,7 @@ impl App {
                 && self.accounts[i].account.password != PasswordFrom::Command
                 && !crate::oauth::built_in(&self.accounts[i].account)
             {
-                self.prompt = Some(Prompt::new(PromptKind::Password(i), ""));
+                self.prompt = Some(Prompt::new(PromptKind::Password(i), "").on_its_own());
             }
             return;
         }
@@ -4546,6 +4624,10 @@ impl App {
             Event::Paste(pasted) => {
                 let pasted = text::first_chars(&pasted, 4 << 20).to_string();
                 if let Some(prompt) = self.prompt.as_mut() {
+                    // Keys read together come as a paste.
+                    if prompt.early() {
+                        return;
+                    }
                     let room = MAX_PROMPT.saturating_sub(prompt.text().chars().count());
                     let line = if matches!(prompt.kind, PromptKind::Password(_)) {
                         pasted
@@ -4597,6 +4679,7 @@ impl App {
             return self.ask_quit();
         }
         if self.confirm.is_some() {
+            self.prompt_covered();
             return self.on_confirm_key(key);
         }
         if self.prompt.is_some() {
@@ -4635,8 +4718,16 @@ impl App {
                 }
                 KeyCode::Char('R') => {
                     for i in 0..self.accounts.len() {
-                        if let Some(worker) = &self.accounts[i].worker {
-                            worker.creds.retry();
+                        let account = &self.accounts[i];
+                        let creds =
+                            (account.worker.as_ref().map(|w| &w.creds)).or(account.creds.as_ref());
+                        let anew = creds.is_some_and(|creds| creds.retry());
+                        // Asked for again if the keychain is still locked.
+                        let locked =
+                            matches!(account.state, State::NeedPassword { locked: true, .. });
+                        if locked || anew {
+                            self.accounts[i].password_put_off = false;
+                            self.accounts[i].keychain_said = false;
                         }
                         self.check(i, true);
                     }
@@ -4945,6 +5036,9 @@ impl App {
         let Some(prompt) = self.prompt.as_mut() else {
             return;
         };
+        if prompt.early() {
+            return;
+        }
         match key.code {
             KeyCode::Esc => {
                 if let PromptKind::Password(i) = prompt.kind
@@ -4966,6 +5060,7 @@ impl App {
                         // The next account waiting for its password asks.
                         let next = (0..self.accounts.len()).find(|&j| {
                             j != i
+                                && self.types_password(j)
                                 && matches!(self.accounts[j].state, State::NeedPassword { .. })
                                 && !self.accounts[j].password_put_off
                         });
@@ -5000,6 +5095,13 @@ impl App {
         }
     }
 
+    /// Whether an account's password is one to type: not a sign-in in the
+    /// browser, nor what a command prints.
+    fn types_password(&self, i: usize) -> bool {
+        let account = &self.accounts[i].account;
+        account.password != PasswordFrom::Command && account.auth != account::Auth::Oauth2
+    }
+
     fn use_password(&mut self, i: usize, password: String) {
         if password.is_empty() || i >= self.accounts.len() {
             return;
@@ -5007,8 +5109,13 @@ impl App {
         let Some(worker) = &self.accounts[i].worker else {
             return;
         };
-        let creds = worker.creds.clone();
-        futures::executor::block_on(creds.set(Secret::new(password)));
+        worker.creds.set(Secret::new(password));
+        // Said, behind the prompt, of what this password is instead of.
+        let name = self.account_name(i);
+        let said = [refused_text(&name), locked_text(&name)];
+        if (self.status.as_ref()).is_some_and(|s| said.iter().any(|t| s.text.starts_with(t))) {
+            self.status = None;
+        }
         self.accounts[i].password_put_off = false;
         self.accounts[i].state = State::Connecting;
         self.check(i, true);
@@ -5245,24 +5352,49 @@ impl App {
         }
     }
 
+    /// Says a failure on the status line, from any thread.
+    fn report_failures(&self) -> impl Fn(String) + Send + Sync + 'static {
+        let tx = Mutex::new(self.tx.clone());
+        move |error| {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send(AppEvent::Failed {
+                    error: text::one_line(&error, 300),
+                });
+            }
+        }
+    }
+
     fn remove_account(&mut self, i: usize) {
         if i >= self.accounts.len() {
             return;
         }
         let state = self.accounts.remove(i);
         let id = state.id.clone();
+        // Whether it could have been kept there.
+        let in_keychain = Credentials::new(state.account.clone(), true).uses_keychain();
+        for creds in (state.worker.iter().map(|w| &w.creds)).chain(&state.creds) {
+            creds.remove();
+        }
         drop(state);
         let _ = self.store.forget_account(&id);
+        let mut problem = None;
+        if !self.keychain && !self.demo && in_keychain {
+            problem = Some(format!(
+                "Removed {id}, but the keychain can't be opened: a password kept there is still there"
+            ));
+        }
         if let Some(path) = &self.accounts_path
             && let Err(e) = account::remove(path, &id)
         {
-            self.error(format!("{e:#}"));
+            problem = Some(format!("{e:#}"));
         }
-        if !self.demo {
-            let id = id.clone();
-            tokio::spawn(async move {
-                let _ = crate::secrets::keychain_delete(&id).await;
-                let _ = crate::secrets::keychain_delete(&crate::secrets::token_key(&id)).await;
+        if self.keychain && !self.demo {
+            let report = self.report_failures();
+            let entries = vec![id.clone(), crate::secrets::token_key(&id)];
+            crate::keychain::delete(entries, move |e| {
+                if in_keychain {
+                    report(format!("{e:#}"));
+                }
             });
         }
         // Indexes past `i` moved down by one: nothing may keep one.
@@ -5291,7 +5423,10 @@ impl App {
         };
         self.sidebar_selected = 0;
         self.reload();
-        self.info(format!("Removed {id}"));
+        match problem {
+            Some(problem) => self.error(problem),
+            None => self.info(format!("Removed {id}")),
+        }
         if self.accounts.is_empty() {
             self.setup = Some(Setup::default());
         }
@@ -5507,36 +5642,41 @@ impl App {
             setup.error = Some(format!("{e:#}"));
             return;
         }
-        // The login worked: what it took is kept (the refresh token, when
-        // signing in, in its own entry). Nothing for an account that signs
-        // in here and hasn't (saved without checking): no password is its.
-        let kept = match &tokens {
-            Some(tokens) => {
-                (tokens.refresh.clone()).map(|t| (crate::secrets::token_key(&account.id()), t))
-            }
-            None if crate::oauth::built_in(&account) || password.is_empty() => None,
-            None => Some((account.id(), Secret::new(password.clone()))),
-        };
-        if account.password == PasswordFrom::Keychain
-            && !self.demo
-            && let Some((key, secret)) = kept
-        {
-            let tx = self.tx.clone();
-            tokio::spawn(async move {
-                if let Err(e) = crate::secrets::keychain_set(&key, &secret).await {
-                    // The form is closed by now: said on the status line.
-                    let _ = tx.send(AppEvent::Failed {
-                        error: text::one_line(&format!("{e:#}"), 300),
-                    });
-                }
-            });
-        }
         self.setup = None;
         let name = account.shown_name();
+        // The login worked, or it's saved without checking: what it took is
+        // kept (the refresh token, when signing in, in its own entry).
+        // Nothing for an account that signs in here and hasn't: no password
+        // is its.
+        let used = match &tokens {
+            Some(tokens) => Some(tokens.access.clone()),
+            None => (!password.is_empty()).then(|| Secret::new(password.clone())),
+        };
         let password = tokens.is_none().then(|| Secret::new(password));
-        let i = self.add_account(account, password);
-        if let (Some(tokens), Some(worker)) = (tokens, &self.accounts[i].worker) {
-            worker.creds.set_tokens(tokens);
+        let i = self.add_account(account, password.clone());
+        if !self.demo {
+            let account = &self.accounts[i];
+            let creds = match &account.worker {
+                Some(worker) => worker.creds.clone(),
+                // It can't connect now: kept for when it can.
+                None => {
+                    let creds = Credentials::new(account.account.clone(), self.keychain)
+                        .reporting(self.report_failures());
+                    if let Some(password) = password {
+                        creds.set(password);
+                    }
+                    creds
+                }
+            };
+            if account.worker.is_none() {
+                self.accounts[i].creds = Some(creds.clone());
+            }
+            if let Some(tokens) = tokens {
+                creds.set_tokens(tokens);
+            }
+            if let Some(used) = used {
+                creds.remember(&used);
+            }
         }
         let inbox = self.accounts[i].inbox();
         self.open_place(Place::Folder {
@@ -5548,6 +5688,14 @@ impl App {
         self.focus = Focus::List;
         self.info(format!("Added {name}"));
     }
+}
+
+fn refused_text(name: &str) -> String {
+    format!("{name}: the server refused the password")
+}
+
+fn locked_text(name: &str) -> String {
+    format!("{name}: the keychain is locked or not answering")
 }
 
 /// Signs in with the browser: the link goes to the app to open, and the
@@ -6321,20 +6469,100 @@ pub mod tests {
         assert!(status.error && status.text.contains("offline"), "said why");
     }
 
+    /// The open prompt has been up long enough to take keys.
+    fn seen(app: &mut App) {
+        app.prompt.as_mut().unwrap().opened -= CONFIRM_GRACE;
+    }
+
     #[tokio::test]
     async fn a_password_prompt_put_off_isnt_opened_again_on_its_own() {
         let mut app = app();
         with_mail(&mut app);
-        let need = || worker::Event::State(State::NeedPassword { refused: true });
+        let need = || {
+            worker::Event::State(State::NeedPassword {
+                refused: true,
+                locked: false,
+            })
+        };
         app.on_worker(0, need());
         assert!(matches!(
             app.prompt.as_ref().map(|p| p.kind),
             Some(PromptKind::Password(0))
         ));
         app.on_key(key(KeyCode::Esc));
+        assert!(app.prompt.is_some(), "meant for what it covered");
+        seen(&mut app);
+        app.on_key(key(KeyCode::Esc));
         assert!(app.prompt.is_none());
         app.on_worker(0, need());
         assert!(app.prompt.is_none(), "put off: keys stay the list's");
+    }
+
+    #[tokio::test]
+    async fn a_locked_keychain_is_said_once_and_asked_about_again_after_r() {
+        let mut app = app();
+        with_mail(&mut app);
+        let need = |app: &mut App, locked| {
+            app.status = None;
+            let state = State::NeedPassword {
+                refused: false,
+                locked,
+            };
+            app.on_worker(0, worker::Event::State(state));
+        };
+        need(&mut app, true);
+        // It came up by itself: the list's keys don't end up in it.
+        app.on_terminal(Event::Paste("jd".into()));
+        app.on_key(key(KeyCode::Char('j')));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.prompt.as_ref().map(|p| p.text()), Some("".into()));
+        seen(&mut app);
+        app.on_key(key(KeyCode::Esc));
+        need(&mut app, true);
+        assert!(app.prompt.is_none() && app.status.is_none(), "said already");
+        app.on_key(key(KeyCode::Char('R')));
+        need(&mut app, true);
+        assert!(app.prompt.is_some(), "R: asked again");
+        // Online by itself: the prompt stays, or what's typed next would be
+        // commands.
+        app.on_worker(0, worker::Event::State(State::Connecting));
+        app.on_worker(0, worker::Event::State(State::Online));
+        assert!(app.prompt.is_some());
+        app.prompt = None;
+        // Without a locked keychain, R only checks for mail.
+        need(&mut app, false);
+        seen(&mut app);
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('R')));
+        need(&mut app, false);
+        assert!(app.prompt.is_none(), "still put off");
+    }
+
+    #[tokio::test]
+    async fn only_accounts_with_a_password_to_type_ask_for_one() {
+        let mut app = app();
+        let second = Account {
+            email: "second@example.org".into(),
+            ..Account::default()
+        };
+        app.add_account(second, None);
+        assert_eq!(app.accounts.len(), 2);
+        let asked = |app: &mut App| {
+            app.prompt = None;
+            for i in 0..2 {
+                app.accounts[i].state = State::NeedPassword {
+                    refused: false,
+                    locked: true,
+                };
+            }
+            app.prompt = Some(Prompt::new(PromptKind::Password(0), "typed"));
+            app.on_key(key(KeyCode::Enter));
+            app.prompt.as_ref().map(|p| p.kind)
+        };
+        assert!(matches!(asked(&mut app), Some(PromptKind::Password(1))));
+        // The next one signs in with the browser, or runs a command.
+        Arc::make_mut(&mut app.accounts[1].account).auth = account::Auth::Oauth2;
+        assert!(asked(&mut app).is_none());
     }
 
     #[tokio::test]

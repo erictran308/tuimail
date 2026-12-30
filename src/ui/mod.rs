@@ -257,11 +257,28 @@ fn status_bar(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+/// The account's password is in a keychain that's locked or doesn't answer.
+fn keychain_locked(app: &App, i: usize) -> bool {
+    (app.accounts.get(i))
+        .is_some_and(|a| matches!(a.state, State::NeedPassword { locked: true, .. }))
+}
+
 /// The keys that work where you are.
 fn hints(app: &App) -> &'static str {
     if let Some(prompt) = &app.prompt {
         return match prompt.kind {
             PromptKind::Search => "`Enter` search · `Esc` cancel · `Ctrl-u` clear",
+            // Over anything else, that would get the R.
+            PromptKind::Password(i)
+                if keychain_locked(app, i)
+                    && app.composer.is_none()
+                    && app.picker.is_none()
+                    && app.help.is_none()
+                    && app.setup.is_none()
+                    && app.confirm.is_none() =>
+            {
+                "`Enter` log in · `Esc` then `R` try the keychain again"
+            }
             PromptKind::Password(_) => "`Enter` log in · `Esc` later",
             PromptKind::Attach => "`Enter` attach · `Esc` cancel",
             PromptKind::Tag => "`Enter` tag · `Esc` cancel",
@@ -332,11 +349,16 @@ fn prompt(frame: &mut Frame, app: &mut App, area: Rect) {
     let label = match app.prompt.as_ref().map(|p| p.kind) {
         Some(PromptKind::Search) => format!(" {} Search ", app.icons.search),
         Some(PromptKind::Password(i)) => format!(
-            " Password for {} ",
+            " Password for {}{} ",
             app.accounts
                 .get(i)
-                .map(|a| fit(&a.account.email, 50))
-                .unwrap_or_default()
+                .map(|a| fit(&a.account.email, 40))
+                .unwrap_or_default(),
+            if keychain_locked(app, i) {
+                ": keychain unavailable"
+            } else {
+                ""
+            }
         ),
         Some(PromptKind::Attach) => " Attach a file: its full path, or drop it here ".into(),
         Some(PromptKind::Tag) => " New tag: one word, like work or receipts ".into(),

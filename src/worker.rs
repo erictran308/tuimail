@@ -170,9 +170,11 @@ pub enum State {
     Connecting,
     Online,
     Offline(String),
-    /// No password is known, or the server refused it (`refused`).
+    /// No password is known, or the server refused it (`refused`), or the
+    /// keychain it's in is locked or doesn't answer (`locked`).
     NeedPassword {
         refused: bool,
+        locked: bool,
     },
 }
 
@@ -341,13 +343,16 @@ pub fn spawn(creds: Credentials, endpoints: Endpoints, sink: Sink) -> Worker {
 
 /// A failure while connecting, sorted for the app.
 fn login_failed(error: &anyhow::Error) -> State {
-    if error.downcast_ref::<NeedPassword>().is_some() {
-        State::NeedPassword { refused: false }
+    let need = |refused, locked| State::NeedPassword { refused, locked };
+    if error.is::<NeedPassword>() {
+        need(false, false)
+    } else if error.is::<crate::keychain::Locked>() {
+        need(false, true)
     } else if error.downcast_ref::<imap::Refused>().is_some()
         || error.downcast_ref::<pop3::Refused>().is_some()
         || error.downcast_ref::<smtp::Refused>().is_some()
     {
-        State::NeedPassword { refused: true }
+        need(true, false)
     } else {
         State::Offline(text::one_line(&format!("{error:#}"), 300))
     }
@@ -359,12 +364,12 @@ async fn imap_login(creds: &Credentials, endpoint: &Endpoint) -> Result<(Session
     let account = creds.account();
     match imap::connect(endpoint, account.username(), secret.expose(), account.auth).await {
         Ok(session) => {
-            let _ = creds.remember(&secret).await;
+            creds.remember(&secret);
             Ok(session)
         }
         Err(e) => {
             if e.downcast_ref::<imap::Refused>().is_some() {
-                creds.refused(&secret).await;
+                creds.refused(&secret);
             }
             Err(e)
         }
@@ -989,12 +994,12 @@ async fn pop_check(
             Ok(pop) => pop,
             Err(e) => {
                 if e.downcast_ref::<pop3::Refused>().is_some() {
-                    creds.refused(&secret).await;
+                    creds.refused(&secret);
                 }
                 return Err(e);
             }
         };
-    let _ = creds.remember(&secret).await;
+    creds.remember(&secret);
     let ids = pop.uidl().await?;
     let sizes: HashMap<u32, u64> = pop.list().await?.into_iter().collect();
     let mut popped = Popped {
@@ -1083,7 +1088,12 @@ pub async fn send(
             .any(|c| c.downcast_ref::<smtp::Refused>().is_some())
         && account.smtp_username() == account.username()
     {
-        creds.refused(&secret).await;
+        creds.refused(&secret);
+    }
+    // Signing in here, sending may have renewed the token. Never a password:
+    // a server that asks for no login has sent without checking it.
+    if result.is_ok() && creds.signs_in() {
+        creds.remember(&secret);
     }
     result
 }
@@ -1092,6 +1102,7 @@ pub async fn send(
 pub fn needs_password(error: &anyhow::Error) -> bool {
     error.chain().any(|c| {
         c.downcast_ref::<NeedPassword>().is_some()
+            || c.downcast_ref::<crate::keychain::Locked>().is_some()
             || c.downcast_ref::<smtp::Refused>().is_some()
             || c.downcast_ref::<imap::Refused>().is_some()
             || c.downcast_ref::<pop3::Refused>().is_some()
@@ -1152,12 +1163,13 @@ mod tests {
     #[test]
     fn login_failures_are_told_apart() {
         let need = anyhow!(NeedPassword);
-        assert_eq!(login_failed(&need), State::NeedPassword { refused: false });
+        let state = |refused, locked| State::NeedPassword { refused, locked };
+        assert_eq!(login_failed(&need), state(false, false));
+        let locked = anyhow!(crate::keychain::Locked("locked".into()));
+        assert_eq!(login_failed(&locked), state(false, true));
+        assert!(needs_password(&locked));
         let refused = anyhow!(imap::Refused("no".into()));
-        assert_eq!(
-            login_failed(&refused),
-            State::NeedPassword { refused: true }
-        );
+        assert_eq!(login_failed(&refused), state(true, false));
         assert!(matches!(
             login_failed(&anyhow!("timeout")),
             State::Offline(_)
